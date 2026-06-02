@@ -1,0 +1,253 @@
+# ============================================
+# CU PARTICLE DEPOSITION ON AL SUBSTRATE
+# Cold Spray MD Simulation - LAMMPS Script
+# Potential: CuAlW.txt
+# ============================================
+# ATOM COUNT (this geometry):
+#   Al substrate (~18,000 atoms): box -60 60 -60 60 -20 5, FCC a=4.05 Ang
+#   Cu particle  (~354 atoms):    sphere r=10 Ang, FCC a=3.615 Ang
+#   TOTAL        ~18,354 atoms
+# ============================================
+# KEY UNIT CONVERSIONS (LAMMPS metal units):
+#   velocity : Ang/ps   (500 m/s = 5.0 Ang/ps)
+#   pressure : bar
+#   energy   : eV
+#   time     : ps
+# ============================================
+
+# ============================================
+# INITIALIZATION
+# ============================================
+units           metal
+dimension       3
+atom_style      atomic
+
+# FIX: boundary changed from "p p s" to "s s s"
+# "p p s" caused periodic wrapping in X and Y — atoms at substrate
+# edges were folding through the boundary during impact deformation.
+# "s s s" = shrink-wrap all sides: box auto-resizes, no wrapping.
+boundary        s s s
+
+# ============================================
+# INPUT PARAMETERS
+# ============================================
+variable        particle_velocity  equal -5.0         # Ang/ps = 500 m/s downward
+variable        substrate_temp     equal 300           # K
+variable        particle_radius    equal 10            # Angstrom
+
+# ============================================
+# SYSTEM SETUP
+# atom types: 1=Al (substrate), 2=Cu (particle)
+# ============================================
+
+# FIX: box extended to -60 60 in X/Y (was -50 50)
+# Extra buffer prevents edge atoms from entering the impact zone
+# and eliminates the substrate bowing seen at the edges
+lattice         fcc 4.05
+region          box block -60 60 -60 60 -20 80
+create_box      2 box
+
+region          substrate block -60 60 -60 60 -20 5
+create_atoms    1 region substrate
+
+# Cu particle: center at z=40, surface at z=5, gap = 35 Ang
+# travel time = 35 Ang / 5.0 Ang/ps = 7 ps = 7000 steps
+lattice         fcc 3.615
+region          particle_reg sphere 0 0 40 ${particle_radius}
+create_atoms    2 region particle_reg
+
+# ============================================
+# MATERIAL PROPERTIES
+# Type 1 = Al, Type 2 = Cu
+# ============================================
+mass            1 26.9815
+mass            2 63.546
+
+pair_style      eam/alloy
+pair_coeff      * * CuAlW.txt Al Cu
+
+# ============================================
+# ENERGY MINIMIZATION
+# ============================================
+minimize        1.0e-4 1.0e-6 1000 10000
+
+# ============================================
+# GROUP DEFINITIONS
+# type-based groups: safe when atoms move out of original regions
+# ============================================
+group           substrate_all  type 1
+group           particle       type 2
+
+# FIX: bottom anchor region updated to match new -60 60 box
+region          bottom         block -60 60 -60 60 -20 -5
+group           bottom         region bottom
+group           mobile         subtract all bottom
+group           mobile_sub     intersect substrate_all mobile
+
+# ============================================
+# INITIAL CONDITIONS
+# ============================================
+# Bottom layer: permanently frozen
+fix             freeze   bottom setforce 0.0 0.0 0.0
+velocity        bottom   set    0.0 0.0 0.0
+
+# Particle: frozen during equilibration, released after
+fix             freeze_p particle setforce 0.0 0.0 0.0
+velocity        particle set 0.0 0.0 0.0
+
+# Substrate mobile atoms: thermal at 300 K
+velocity        mobile_sub create ${substrate_temp} 48279 dist gaussian
+
+# ============================================
+# THERMOSTATS & INTEGRATORS
+# ============================================
+compute         mobile_temp   mobile   temp
+compute         particle_temp particle temp
+
+fix             1 particle   nve
+fix             2 mobile_sub nvt temp ${substrate_temp} ${substrate_temp} 0.1
+fix             mom_zero mobile momentum 100 linear 1 1 1
+
+# Track particle z centre-of-mass — watch it approach in thermo output
+compute         pcm        particle com
+variable        particle_z equal   c_pcm[3]
+
+# ============================================
+# STRESS COMPUTATION
+# single-line von_mises: & continuation illegal in variable command
+# ============================================
+compute         stress_atom all stress/atom NULL
+
+variable        sxx atom c_stress_atom[1]
+variable        syy atom c_stress_atom[2]
+variable        szz atom c_stress_atom[3]
+variable        sxy atom c_stress_atom[4]
+variable        sxz atom c_stress_atom[5]
+variable        syz atom c_stress_atom[6]
+
+variable        von_mises atom sqrt(0.5*((v_sxx-v_syy)^2+(v_syy-v_szz)^2+(v_szz-v_sxx)^2+6.0*(v_sxy^2+v_sxz^2+v_syz^2)))
+variable        pressure  atom -(v_sxx+v_syy+v_szz)/3.0
+
+# ============================================
+# NEIGHBOR SETTINGS
+# ============================================
+neighbor        2.0 bin
+neigh_modify    delay 0 every 1 check yes
+
+# ============================================
+# TIMESTEP
+# ============================================
+timestep        0.001
+
+# ============================================
+# THERMO OUTPUT
+# v_particle_z lets you confirm particle is moving toward substrate
+# ============================================
+thermo          100
+thermo_style    custom step temp c_mobile_temp c_particle_temp ke pe etotal press atoms v_particle_z
+thermo_modify   norm no
+
+# ============================================
+# PHASE 0 — EQUILIBRATION
+# Particle frozen, substrate thermalizes to 300 K
+# ============================================
+dump            d0 all custom 100 cu_al_equil.lammpstrj &
+                id type x y z &
+                c_stress_atom[1] c_stress_atom[2] c_stress_atom[3] &
+                v_von_mises v_pressure
+dump_modify     d0 sort id
+
+run             1000
+
+undump          d0
+
+# Release particle and set impact velocity
+unfix           freeze_p
+velocity        particle set 0.0 0.0 ${particle_velocity}
+
+# ============================================
+# PHASE 1 — APPROACH
+# gap = 35 Ang, speed = 5.0 Ang/ps -> 7000 steps minimum
+# running 10000 steps (10 ps) for safe margin
+# ============================================
+dump            d1 all custom 200 cu_al_approach.lammpstrj &
+                id type x y z &
+                c_stress_atom[1] c_stress_atom[2] c_stress_atom[3] &
+                v_von_mises v_pressure
+dump_modify     d1 sort id
+
+run             10000
+
+undump          d1
+
+# ============================================
+# PHASE 2 — IMPACT (dense output to capture deformation)
+# ============================================
+dump            d2 all custom 50 cu_al_impact.lammpstrj &
+                id type x y z v_von_mises v_pressure
+dump_modify     d2 sort id
+
+run             5000
+
+undump          d2
+
+# ============================================
+# PHASE 3 — POST-IMPACT RELAXATION
+# ============================================
+dump            d3 all custom 200 cu_al_postimpact.lammpstrj &
+                id type x y z &
+                c_stress_atom[1] c_stress_atom[2] c_stress_atom[3] &
+                v_von_mises v_pressure
+dump_modify     d3 sort id
+
+run             5000
+
+undump          d3
+
+# ============================================
+# PHASE 4 — FINAL RELAXATION
+# ============================================
+run             3000
+
+# ============================================
+# FINAL ANALYSIS
+# ============================================
+compute         max_vm      all reduce max v_von_mises
+compute         avg_vm      all reduce ave v_von_mises
+compute         max_press   all reduce max v_pressure
+compute         min_press   all reduce min v_pressure
+
+run             0
+
+variable        max_vm_val    equal c_max_vm
+variable        avg_vm_val    equal c_avg_vm
+variable        max_press_val equal c_max_press
+variable        min_press_val equal c_min_press
+variable        ke_final      equal ke
+variable        pe_final      equal pe
+
+print           "================================================"
+print           "=== CU ON AL COLD SPRAY DEPOSITION RESULTS ==="
+print           "================================================"
+print           "Boundary:                        s s s (no wrapping)"
+print           "Box X/Y:                         -60 to 60 Ang"
+print           "Atom count — Al substrate:       ~18000"
+print           "Atom count — Cu particle:        ~354"
+print           "Atom count — Total:              ~18354"
+print           "Impact velocity (Ang/ps):        -5.0  [= 500 m/s]"
+print           "Particle radius (Ang):           ${particle_radius}"
+print           "Substrate temperature (K):       ${substrate_temp}"
+print           "------------------------------------------------"
+print           "Maximum von Mises stress (bar):  ${max_vm_val}"
+print           "Average von Mises stress (bar):  ${avg_vm_val}"
+print           "Maximum pressure (bar):          ${max_press_val}"
+print           "Minimum pressure (bar):          ${min_press_val}"
+print           "------------------------------------------------"
+print           "Kinetic energy final (eV):       ${ke_final}"
+print           "Potential energy final (eV):     ${pe_final}"
+print           "================================================"
+
+write_data      final_cu_al_cs.data
+write_restart   cu_al_cs.restart
+
+print           "Simulation completed successfully!"
